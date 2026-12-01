@@ -6,7 +6,7 @@ if(WIN32)
   cmake_policy(SET CMP0074 NEW) # CMake 3.12 required
 endif(WIN32)
 
-project(rs_driver VERSION 1.5.17)
+project(rs_driver VERSION 1.5.20)
 
 #========================
 #  Project setup
@@ -15,13 +15,21 @@ if (CMAKE_BUILD_TYPE STREQUAL "")
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+#========================
+#  Add ZMQ
+#========================
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ZMQ REQUIRED libzmq)
+include_directories(${ZMQ_INCLUDE_DIRS})
+list(APPEND EXTERNAL_LIBS ${ZMQ_LIBRARIES})  # <-- make sure we link it later
+
 #=============================
 #  Compile Features
 #=============================
 option(DISABLE_PCAP_PARSE         "Disable PCAP file parse" OFF) 
 option(ENABLE_TRANSFORM           "Enable transform functions" OFF)
 
-option(ENABLE_MODIFY_RECVBUF       "Enable modify size of RCVBUF" OFF)
+option(ENABLE_MODIFY_RECVBUF       "Enable modify size of RCVBUF" ON)
 option(ENABLE_WAIT_IF_QUEUE_EMPTY "Enable waiting for a while in handle thread if the queue is empty" OFF)
 option(ENABLE_EPOLL_RECEIVE       "Receive packets with epoll() instead of select()" OFF)
 
@@ -148,8 +156,6 @@ if(${ENABLE_TRANSFORM})
 
 endif(${ENABLE_TRANSFORM})
 
-
-
 #============================
 #  Build Demos, Tools, Tests
 #============================
@@ -243,4 +249,3 @@ if(UNIX AND ${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_SOURCE_DIR})
   endif(NOT TARGET uninstall)
 
 endif(UNIX AND ${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_SOURCE_DIR})
-

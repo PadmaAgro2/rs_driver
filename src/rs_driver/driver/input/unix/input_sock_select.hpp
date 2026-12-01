@@ -32,14 +32,26 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
-#include <rs_driver/driver/input/input.hpp>
+#ifdef __QNX__
+#define FD_SETSIZE 1024
+#include <pthread.h>
+#include <sched.h>
+#include <sys/neutrino.h>
+#include <sys/syspage.h>
+#include <rs_driver/driver/input/unix/qnx_recvmmsg.hpp>
+#endif
 
+#include <rs_driver/driver/input/input.hpp>
 #include <unistd.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <vector>
+#include <memory>
+#include <cerrno>
+#include <cstring> 
 
 namespace robosense
 {
@@ -48,12 +60,10 @@ namespace lidar
 class InputSock : public Input
 {
 public:
-  InputSock(const RSInputParam& input_param)
-    : Input(input_param), pkt_buf_len_(ETH_LEN),
-      sock_offset_(0), sock_tail_(0)
+  InputSock(const RSInputParam& input_param) : Input(input_param), pkt_buf_len_(ETH_LEN), sock_offset_(0), sock_tail_(0)
   {
     sock_offset_ += input_param.user_layer_bytes;
-    sock_tail_   += input_param.tail_layer_bytes;
+    sock_tail_ += input_param.tail_layer_bytes;
   }
 
   virtual bool init();
@@ -66,7 +76,7 @@ private:
 
 protected:
   size_t pkt_buf_len_;
-  int fds_[3]{-1};
+  int fds_[3]{ -1 };
   size_t sock_offset_;
   size_t sock_tail_;
 };
@@ -93,7 +103,8 @@ inline bool InputSock::init()
   fds_[0] = msop_fd;
   fds_[1] = difop_fd;
 
-  if ((input_param_.imu_port != 0) && (input_param_.imu_port != input_param_.msop_port) &&  (input_param_.imu_port != input_param_.difop_port))
+  if ((input_param_.imu_port != 0) && (input_param_.imu_port != input_param_.msop_port) &&
+      (input_param_.imu_port != input_param_.difop_port))
   {
     imu_fd = createSocket(input_param_.imu_port, input_param_.host_address, input_param_.group_address);
     if (imu_fd < 0)
@@ -101,7 +112,7 @@ inline bool InputSock::init()
   }
 
   fds_[2] = imu_fd;
-  
+
   init_flag_ = true;
   return true;
 
@@ -141,8 +152,8 @@ inline InputSock::~InputSock()
   close(fds_[0]);
   if (fds_[1] >= 0)
     close(fds_[1]);
-  
-  if(fds_[2] >= 0)
+
+  if (fds_[2] >= 0)
     close(fds_[2]);
 }
 
@@ -189,16 +200,9 @@ inline int InputSock::createSocket(uint16_t port, const std::string& hostIp, con
 
   if (grpIp != "0.0.0.0")
   {
-#if 0
-    struct ip_mreqn ipm;
-    memset(&ipm, 0, sizeof(ipm));
-    inet_pton(AF_INET, grpIp.c_str(), &(ipm.imr_multiaddr));
-    inet_pton(AF_INET, hostIp.c_str(), &(ipm.imr_address));
-#else
     struct ip_mreq ipm;
     inet_pton(AF_INET, grpIp.c_str(), &(ipm.imr_multiaddr));
     inet_pton(AF_INET, hostIp.c_str(), &(ipm.imr_interface));
-#endif
     ret = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &ipm, sizeof(ipm));
     if (ret < 0)
     {
@@ -207,22 +211,36 @@ inline int InputSock::createSocket(uint16_t port, const std::string& hostIp, con
     }
   }
 
-#ifdef ENABLE_MODIFY_RECVBUF
   {
-    uint32_t opt_val = input_param_.socket_recv_buf, before_set_val,after_set_val = 0;
-    if(opt_val < 1024)
+    uint32_t opt_val = input_param_.socket_recv_buf;
+    uint32_t before_set_val = 0;
+    uint32_t after_set_val = 0;
+    if (opt_val < 4194304)
     {
-      opt_val = 106496;
+      opt_val = 4194304;
     }
     socklen_t opt_len = sizeof(uint32_t);
-    getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char*)&before_set_val, &opt_len);
-    // RS_INFO << "before: recv buf opt_val:" <<before_set_val << std::endl;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char*)&opt_val, opt_len);
-    getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char*)&after_set_val, &opt_len);
-    // RS_INFO << "aftert: recv buf opt_val:" <<after_set_val << std::endl;
+    // get original value
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &before_set_val, &opt_len) == -1)
+    {
+      perror("getsockopt before");
+      return -1;
+    }
+    RS_INFO << "Original receive buffer size: " << before_set_val << " bytes" << RS_REND;
+    // set new value
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &opt_val, opt_len) == -1)
+    {
+      perror("setsockopt");
+      return -1;
+    }
+    // get new value
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &after_set_val, &opt_len) == -1)
+    {
+      perror("getsockopt after");
+      return -1;
+    }
+    RS_INFO << "After setting: receive buffer size: " << after_set_val << " bytes" << RS_REND;
   }
-#endif
-
   {
     int flags = fcntl(fd, F_GETFL, 0);
     ret = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -246,8 +264,41 @@ failSocket:
 
 inline void InputSock::recvPacket()
 {
+#ifdef __QNX__
+  struct sched_param param;
+  param.sched_priority = 50;
+  int ret = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+  if (ret != 0) {
+    RS_WARNING << "Recv_thread_ Failed to set high priority (Error: " << ret << "). "
+              << "Running with normal priority." << RS_REND;
+  }
+  // 0100 = 0x04
+  unsigned run_mask = 0x04;
+  ThreadCtl(_NTO_TCTL_RUNMASK, (void *)run_mask);
+#endif
+int max_fd = std::max(std::max(fds_[0], fds_[1]), fds_[2]);
+  if (max_fd >= FD_SETSIZE) {
+    RS_ERROR << "Socket fd exceeds FD_SETSIZE limit: " << FD_SETSIZE << RS_REND;
+    return;
+  }
 
-  int max_fd = std::max(std::max(fds_[0], fds_[1]), fds_[2]);
+  constexpr int VLEN = 16;
+  struct mmsghdr msgs[VLEN];
+  struct iovec iovs[VLEN];
+  std::vector<std::shared_ptr<Buffer>> pkt_pool(VLEN);
+
+  memset(msgs, 0, sizeof(msgs));
+  for (int i = 0; i < VLEN; i++) {
+    iovs[i].iov_base = nullptr;
+    iovs[i].iov_len = 0;
+    msgs[i].msg_hdr.msg_name = NULL; 
+    msgs[i].msg_hdr.msg_namelen = 0;
+    msgs[i].msg_hdr.msg_iov = &iovs[i];
+    msgs[i].msg_hdr.msg_iovlen = 1;
+    msgs[i].msg_hdr.msg_control = NULL;
+    msgs[i].msg_hdr.msg_controllen = 0;
+    msgs[i].msg_hdr.msg_flags = 0;
+  }
 
   while (!to_exit_recv_)
   {
@@ -257,7 +308,7 @@ inline void InputSock::recvPacket()
     if (fds_[1] >= 0)
       FD_SET(fds_[1], &rfds);
 
-    if(fds_[2] >= 0)
+    if (fds_[2] >= 0)
     {
       FD_SET(fds_[2], &rfds);
     }
@@ -274,7 +325,6 @@ inline void InputSock::recvPacket()
     {
       if (errno == EINTR)
         continue;
-
       perror("select: ");
       break;
     }
@@ -283,17 +333,31 @@ inline void InputSock::recvPacket()
     {
       if ((fds_[i] >= 0) && FD_ISSET(fds_[i], &rfds))
       {
-        std::shared_ptr<Buffer> pkt = cb_get_pkt_(pkt_buf_len_);
-        ssize_t ret = recvfrom(fds_[i], pkt->buf(), pkt->bufSize(), 0, NULL, NULL);
-        if (ret < 0)
-        {
-          perror("recvfrom: ");
-          break;
+        for (int k = 0; k < VLEN; ++k) {
+          if (pkt_pool[k] == nullptr) {
+            pkt_pool[k] = cb_get_pkt_(pkt_buf_len_);
+          }
+          iovs[k].iov_base = pkt_pool[k]->buf();
+          iovs[k].iov_len = pkt_pool[k]->bufSize();
         }
-        else if (ret > 0)
+        int n_pkts = recvmmsg(fds_[i], msgs, VLEN, MSG_DONTWAIT, NULL);
+        if (n_pkts < 0)
         {
-          pkt->setData(sock_offset_, ret - sock_offset_ - sock_tail_);
-          pushPacket(pkt);
+           if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+              perror("recvmmsg: ");
+           }
+           continue;
+        }
+        
+        for (int k = 0; k < n_pkts; k++) 
+        {
+          ssize_t data_len = msgs[k].msg_len;
+          if (data_len > (ssize_t)(sock_offset_ + sock_tail_)) 
+          {
+            pkt_pool[k]->setData(sock_offset_, data_len - sock_offset_ - sock_tail_);
+            pushPacket(pkt_pool[k]);
+            pkt_pool[k] = nullptr; 
+          }
         }
       }
     }
